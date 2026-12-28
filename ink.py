@@ -4,7 +4,10 @@ Every colour point is a drop of ink. Ink is carried by the flow, diffuses into
 the paper, and dries at a constant rate. The amount c(x, y) of one ink that
 ends up at each place solves the steady equation
 
-    c  +  div(velocity * c)  -  div(spread^2 * grad c)  =  drop
+    c  +  div(velocity * c)  -  div(D * grad c)  =  drop
+
+D is the diffusion: spread^2 in every direction on still paper, but smaller
+across the flow than along it where ink is moving (see `follow`).
 
 The final colour at a pixel is the average of the ink colours, weighted by how
 much of each ink arrived. Because the equation is linear we factorise it once
@@ -21,7 +24,7 @@ from scipy.sparse.linalg import splu
 from threadpoolctl import threadpool_limits
 
 CELLS = 24_000      # simulation grid size: more = finer detail but slower
-MAX_PECLET = 4.0    # adds a little diffusion where flow is too fast for the grid
+THINNEST = 0.1      # at follow = 1, soaking across a strong flow shrinks to this
 
 _pool = ThreadPoolExecutor(4)   # renders strips of the image in parallel
 # numpy's own multithreading fights with that pool and makes it ~5x slower.
@@ -39,7 +42,8 @@ class Drop:
 class InkSolver:
     """The ink equation, factorised for one flow field."""
 
-    def __init__(self, flow, aspect, run=0.5, spread=0.12, cells=CELLS):
+    def __init__(self, flow, aspect, run=1.0, spread=0.12, follow=0.7,
+                 cells=CELLS):
         self.ny = ny = max(8, round(np.sqrt(cells / aspect)))
         self.nx = nx = max(8, round(ny * aspect))
         self.aspect = aspect
@@ -48,39 +52,47 @@ class InkSolver:
         self.yc = (np.arange(ny) + 0.5) * hy
         self._cache = {}
 
-        index = np.arange(nx * ny).reshape(ny, nx)
+        gx, gy = np.meshgrid(self.xc, self.yc)
+        u, v = flow.velocity(gx, gy, ("cells", nx, ny, aspect))
+        speed = np.hypot(u, v)
+        tx, ty = u / np.maximum(speed, 1e-9), v / np.maximum(speed, 1e-9)
+
+        # Diffusion along and across the flow. Where the paper is still the
+        # two are equal, i.e. ink soaks outwards in circles.
+        grip = follow * np.tanh(2 * speed) * (run > 0)
+        across = (spread * (1 - (1 - THINNEST) * grip)) ** 2
+        along = np.maximum(spread**2, run * speed * hy)
+        dxx = across + (along - across) * tx * tx
+        dxy = (along - across) * tx * ty
+        dyy = across + (along - across) * ty * ty
+
+        # Each cell exchanges ink with neighbours in three directions, chosen
+        # to suit the local flow, so that ink isn't smeared by the grid.
+        ex, ey, rate = _directions(dxx / hx**2, dxy / (hx * hy), dyy / hy**2)
+        # Drift towards a neighbour, as an exponent: (D^-1 velocity) . step
+        push = run * speed / along * (tx * ex * hx + ty * ey * hy)
+        row, col = np.mgrid[:ny, :nx]
+        here = row * nx + col
         diagonal = np.ones(nx * ny)
         rows, cols, vals = [], [], []
+        for sign in (1, -1):
+            to_row, to_col = row + sign * ey, col + sign * ex
+            back = rate / 2 * _bernoulli(sign * push)
+            forward = rate / 2 * _bernoulli(-sign * push)
+            inside = ((to_row >= 0) & (to_row < ny) & (to_col >= 0) & (to_col < nx))
+            p = np.broadcast_to(here, inside.shape)[inside]
+            q = (to_row * nx + to_col)[inside]
+            f, b = forward[inside], back[inside]
+            diagonal += np.bincount(p, f, nx * ny) + np.bincount(q, b, nx * ny)
+            rows += [q, p]
+            cols += [p, q]
+            vals += [-f, -b]
+            # Ink carried past an edge runs off the paper.
+            lost = np.where(inside, 0, np.maximum(forward - back, 0)).sum(axis=0)
+            diagonal += lost.ravel()
 
-        def faces(vel, left, right, h):
-            """Exchange of ink across the faces between neighbouring cells."""
-            d = np.maximum(spread**2, np.abs(vel) * h / MAX_PECLET)
-            pe = vel * h / d
-            back = _bernoulli(pe) * d / h**2       # right -> left
-            forward = back + vel / h               # left -> right
-            np.add.at(diagonal, left.ravel(), forward.ravel())
-            np.add.at(diagonal, right.ravel(), back.ravel())
-            rows.extend([right.ravel(), left.ravel()])
-            cols.extend([left.ravel(), right.ravel()])
-            vals.extend([-forward.ravel(), -back.ravel()])
-
-        # Velocities on vertical faces (including the paper's edges).
-        gx, gy = np.meshgrid(np.arange(nx + 1) * hx, self.yc)
-        u = run * flow.velocity(gx, gy, ("u", nx, ny, aspect))[0]
-        faces(u[:, 1:-1], index[:, :-1], index[:, 1:], hx)
-        # ... and on horizontal faces.
-        gx, gy = np.meshgrid(self.xc, np.arange(ny + 1) * hy)
-        v = run * flow.velocity(gx, gy, ("v", nx, ny, aspect))[1]
-        faces(v[1:-1], index[:-1], index[1:], hy)
-
-        # Ink that reaches an edge runs off the paper.
-        diagonal[index[:, 0]] += np.maximum(-u[:, 0], 0) / hx
-        diagonal[index[:, -1]] += np.maximum(u[:, -1], 0) / hx
-        diagonal[index[0]] += np.maximum(-v[0], 0) / hy
-        diagonal[index[-1]] += np.maximum(v[-1], 0) / hy
-
-        rows.append(index.ravel())
-        cols.append(index.ravel())
+        rows.append(here.ravel())
+        cols.append(here.ravel())
         vals.append(diagonal)
         matrix = sp.csc_matrix(
             (np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))))
@@ -104,6 +116,35 @@ class InkSolver:
         return self._cache[key]
 
 
+def _directions(a, b, c):
+    """Split diffusion tensors [[a, b], [b, c]] into three grid directions.
+
+    Returns integer steps ex, ey and rates >= 0 (each with a leading axis of
+    3) such that  tensor = sum(rate * step * step^T).  This is Selling's
+    decomposition; it keeps ink amounts positive for any flow direction.
+    """
+    one, zero = np.ones(a.shape, int), np.zeros(a.shape, int)
+    x = np.stack([one, zero, -one])     # three vectors that sum to zero
+    y = np.stack([zero, one, -one])
+
+    def dot(i, j):
+        return a * x[i] * x[j] + b * (x[i] * y[j] + y[i] * x[j]) + c * y[i] * y[j]
+
+    for _ in range(100):
+        changed = False
+        for i, j, k in ((0, 1, 2), (1, 2, 0), (2, 0, 1)):
+            m = dot(i, j) > 1e-9 * (a + c)
+            if m.any():
+                changed = True
+                for e in (x, y):
+                    ei, ej = e[i][m], e[j][m]
+                    e[i][m], e[j][m], e[k][m] = -ei, ej, ei - ej
+        if not changed:
+            break
+    rate = np.stack([np.maximum(-dot(i, j), 0) for i, j in ((1, 2), (2, 0), (0, 1))])
+    return -y, x, rate
+
+
 def _bernoulli(z):
     """z / (exp(z) - 1), safe at z = 0."""
     small = np.abs(z) < 1e-5
@@ -112,7 +153,7 @@ def _bernoulli(z):
 
 
 def render(solver, drops, width, height, *, blend=0.7, mix="OKLab",
-           paper=0.0, paper_color="#ffffff", grain=0.0):
+           paper=0.0, paper_color="#ffffff"):
     """Render to a (height, width, 3) uint8 array. Row 0 is the TOP."""
     to_mix, from_mix = MIXERS[mix]
     logs = [solver.log_ink(d.x, d.y) + np.log(max(d.amount, 1e-6)) for d in drops]
@@ -138,8 +179,6 @@ def render(solver, drops, width, height, *, blend=0.7, mix="OKLab",
         w = [np.exp(a - biggest) for a in w]
         w = np.stack([a / sum(w) for a in w], axis=-1)
         rgb = linear_to_srgb(from_mix(w @ palette)) * 255
-        if grain:
-            rgb += 40 * grain * rng.standard_normal(rgb.shape[:2] + (1,), np.float32)
         # Random rounding (dither) hides 8-bit banding in slow gradients.
         rgb += rng.random(rgb.shape, np.float32)
         out[rows] = np.clip(rgb, 0, 255)

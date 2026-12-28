@@ -5,7 +5,7 @@ A field is a sum of simple parts, each one a function (x, y) -> (u, v):
 * Stroke  - a hand-drawn current; the field follows the direction of the line
 * Swirl   - a vortex (positive strength = anticlockwise)
 * Burst   - pushes ink outwards (positive) or gathers it inwards (negative)
-* drift and turbulence - whole-canvas background motion
+* drift  - a uniform current across the whole canvas
 
 Coordinates: y runs 0..1 from bottom to top, x runs 0..aspect, left to right.
 
@@ -95,9 +95,6 @@ class Flow:
     parts: list = field(default_factory=list)
     drift: float = 0.0          # uniform current
     drift_angle: float = 0.0    # degrees, anticlockwise from "right"
-    turbulence: float = 0.0
-    turbulence_scale: float = 0.6
-    seed: int = 1
 
     def velocity(self, x, y, grid=None):
         """Velocity (u, v) at arrays of positions x, y.
@@ -108,10 +105,6 @@ class Flow:
         a = np.deg2rad(self.drift_angle)
         u = np.full(x.shape, self.drift * np.cos(a))
         v = np.full(x.shape, self.drift * np.sin(a))
-        if self.turbulence:
-            tu, tv = curl_noise(x, y, self.turbulence_scale, self.seed)
-            u += self.turbulence * tu
-            v += self.turbulence * tv
         for part in self.parts:
             key = (grid, repr(part))
             if grid is None:
@@ -138,18 +131,6 @@ def _resample(p, step=0.03):
     q = np.c_[np.interp(t, s, p[:, 0]), np.interp(t, s, p[:, 1])]
     tangent = np.gradient(q, axis=0)
     return q, tangent / np.maximum(np.hypot(*tangent.T)[:, None], 1e-9)
-
-
-def curl_noise(x, y, scale, seed, modes=24):
-    """Smooth random swirling motion with no sources or sinks (RMS speed 1)."""
-    rng = np.random.default_rng(int(seed))
-    angle = rng.uniform(0, 2 * np.pi, modes)
-    phase = rng.uniform(0, 2 * np.pi, modes)
-    k = 2 * np.pi / scale * rng.uniform(0.5, 1.5, modes)
-    c, s = np.cos(angle), np.sin(angle)
-    wave = np.sqrt(2 / modes) * np.cos(
-        x[..., None] * (k * c) + y[..., None] * (k * s) + phase)
-    return wave @ s, -(wave @ c)
 
 
 def streamlets(flow, aspect, spacing=0.055, steps=6):

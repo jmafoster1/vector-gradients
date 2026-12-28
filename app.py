@@ -39,8 +39,7 @@ PRESETS = {
     "Whirlpool": lambda a: Flow([Swirl(a / 2, 0.5, 0.3, 1.2)]),
     "Two swirls": lambda a: Flow([Swirl(a * 0.3, 0.5, 0.22, 1.2),
                                   Swirl(a * 0.7, 0.5, 0.22, -1.2)]),
-    "Wash down": lambda a: Flow(drift=0.8, drift_angle=-90, turbulence=0.3),
-    "Marbled": lambda a: Flow(turbulence=1.0, turbulence_scale=0.7, seed=3),
+    "Wash down": lambda a: Flow(drift=0.8, drift_angle=-90),
     "Bloom": lambda a: Flow([Burst(a / 2, 0.5, 0.3, 1.2)]),
     "Still": lambda a: Flow(),
 }
@@ -52,13 +51,13 @@ class Document:
     aspect: float = 16 / 9
     flow: Flow = field(default_factory=Flow)
     drops: list = field(default_factory=list)
-    run: float = 0.5            # how far ink travels before drying
+    follow: float = 0.7         # 0 = soaks in circles, 1 = only along the flow
+    run: float = 1.0            # how far ink travels before drying
     spread: float = 0.15        # how far ink diffuses before drying
-    blend: float = 1.0          # softness of the transitions between inks
+    blend: float = 1.5          # softness of the transitions between inks
     mix: str = "OKLab"
     paper: float = 0.0
     paper_color: str = "#ffffff"
-    grain: float = 0.0
 
     def to_json(self):
         d = asdict(self)
@@ -68,7 +67,12 @@ class Document:
     @classmethod
     def from_json(cls, text):
         d = json.loads(text)
+        d.setdefault("follow", 0.0)     # projects saved before this existed
         f = d.pop("flow")
+        # Settings that no longer exist but may be in older project files.
+        d.pop("grain", None)
+        for old in ("turbulence", "turbulence_scale", "seed"):
+            f.pop(old, None)
         parts = [PARTS[p.pop("kind")](**p) for p in f.pop("parts")]
         drops = [Drop(**p) for p in d.pop("drops")]
         return cls(flow=Flow(parts, **f), drops=drops, **d)
@@ -183,11 +187,7 @@ class App:
             self.tool, preset, self.part_panel,
             section("Background motion"),
             slider("Drift", flow, "drift", 0, 2),
-            slider("Drift direction (°)", flow, "drift_angle", -180, 180, 1),
-            slider("Turbulence", flow, "turbulence", 0, 2),
-            slider("Turbulence size", flow, "turbulence_scale", 0.2, 2),
-            self.bind(pn.widgets.IntSlider(name="Turbulence pattern", start=1,
-                                           end=100, width=W), flow, "seed"))
+            slider("Drift direction (°)", flow, "drift_angle", -180, 180, 1))
 
         # Step 2: colour
         self.palette = pn.widgets.Select(
@@ -209,8 +209,7 @@ class App:
                                         options=list(MIXERS), width=W), doc, "mix"),
             slider("Paper showing through", doc, "paper", 0, 1),
             self.bind(pn.widgets.ColorPicker(name="Paper colour", width=W),
-                      doc, "paper_color"),
-            slider("Grain", doc, "grain", 0, 1))
+                      doc, "paper_color"))
 
         # Always visible
         self.show_flow = pn.widgets.Checkbox(name="Show flow lines", value=True)
@@ -234,10 +233,11 @@ class App:
         self.controls = pn.Column(
             self.step, self.flow_panel, self.colour_panel,
             section("Ink"),
-            slider("Run – how far ink is carried", doc, "run", 0, 2),
+            slider("Follow – how tightly ink keeps to the flow", doc, "follow", 0, 1),
+            slider("Run – how far ink is carried", doc, "run", 0, 4),
             slider("Spread – how far ink soaks", doc, "spread", 0.03, 0.4),
-            slider("Blend – softness of edges", doc, "blend", 0.1, 4),
-            width=330, height=860, scroll=True)
+            slider("Blend – softness of edges", doc, "blend", 0.1, 8),
+            width=330, height=900, scroll=True)
         self.notice = pn.pane.Alert("", alert_type="warning", visible=False,
                                     width=640, margin=(5, 10))
         self.canvas = pn.Column(
@@ -316,9 +316,9 @@ class App:
     def draw(self):
         self.dirty = False
         d = self.doc
-        key = repr((d.flow, d.aspect, d.run, d.spread))
+        key = repr((d.flow, d.aspect, d.run, d.spread, d.follow))
         if key != self.solver_key:
-            self.solver = InkSolver(d.flow, d.aspect, d.run, d.spread)
+            self.solver = InkSolver(d.flow, d.aspect, d.run, d.spread, d.follow)
             self.solver_key = key
         height = round(np.sqrt(PREVIEW_PIXELS / d.aspect))
         rgb = self.render(round(height * d.aspect), height)
@@ -348,8 +348,7 @@ class App:
     def render(self, width, height):
         d = self.doc
         return render(self.solver, d.drops, width, height, blend=d.blend,
-                      mix=d.mix, paper=d.paper, paper_color=d.paper_color,
-                      grain=d.grain)
+                      mix=d.mix, paper=d.paper, paper_color=d.paper_color)
 
     def draw_marks(self):
         d, in_flow = self.doc, self.step.value == "flow"
