@@ -238,12 +238,15 @@ class App:
             slider("Spread – how far ink soaks", doc, "spread", 0.03, 0.4),
             slider("Blend – softness of edges", doc, "blend", 0.1, 4),
             width=330, height=860, scroll=True)
+        self.notice = pn.pane.Alert("", alert_type="warning", visible=False,
+                                    width=640, margin=(5, 10))
         self.canvas = pn.Column(
             pn.Row(self.button("Undo", lambda: self.step_history(-1), 80),
                    self.button("Redo", lambda: self.step_history(1), 80),
                    self.button("Clear", self.clear, 80),
                    self.show_flow, self.show_handles, align="center"),
             pn.pane.Bokeh(self.fig),
+            self.notice,
             pn.Row(aspect, self.export_width,
                    pn.Column(save_png, save_json),
                    pn.Column(hint("Open a saved project:"), load)))
@@ -324,6 +327,23 @@ class App:
         self.image.data = dict(
             image=[rgba.view(np.uint32).reshape(rgb.shape[:2])], w=[d.aspect])
         self.draw_marks()
+        self.update_notice()
+
+    def update_notice(self):
+        """Explain the cases where the flow cannot affect the picture."""
+        d = self.doc
+        colors = {drop.color.lower() for drop in d.drops}
+        if d.paper > 0:
+            colors.add(d.paper_color.lower())
+        text = ""
+        if d.drops and len(colors) < 2:
+            text = ("There is only one colour, so it fills the canvas whatever "
+                    "the flow does. Add a drop of another colour, or raise "
+                    "**Paper showing through** in the Colour step.")
+        elif d.drops and d.run == 0:
+            text = "**Run** is 0, so the flow has no effect. Raise it to carry the ink."
+        self.notice.object = text
+        self.notice.visible = bool(text)
 
     def render(self, width, height):
         d = self.doc
